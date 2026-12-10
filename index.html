@@ -1,0 +1,1052 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>Gilgit-Baltistan Physics Playground</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  * { -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; touch-action: none; }
+  canvas { display: block; }
+
+  #hud { position: fixed; top: 10px; left: 12px; color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.7); pointer-events: none; z-index: 5; max-width: 60vw; }
+  #hud h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: .3px; }
+  #hud p { margin: 4px 0 0; font-size: 12px; opacity: .9; line-height: 1.35; }
+
+  #xr { position: fixed; top: 10px; right: 10px; display: flex; gap: 8px; z-index: 20; }
+  /* Override the inline layout styles of three.js VRButton / ARButton so they sit side by side */
+  #xr button, #xr a {
+    position: static !important; left: auto !important; bottom: auto !important;
+    width: auto !important; margin: 0 !important; padding: 10px 14px !important;
+    font: 700 13px system-ui, sans-serif !important; border-radius: 8px !important;
+    background: rgba(0,0,0,.45) !important;
+  }
+
+  #toast { position: fixed; left: 50%; top: 64px; transform: translateX(-50%); background: rgba(0,0,0,.65); color: #fff;
+           padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .4s; pointer-events: none; z-index: 30; white-space: nowrap; }
+
+  #look { position: fixed; top: 0; right: 0; width: 60%; height: 100%; z-index: 2; }
+  #look.full { width: 100%; }
+  #joy { position: fixed; left: 0; bottom: 0; width: 40%; height: 55%; z-index: 3; }
+
+  #btns { position: fixed; right: 16px; bottom: 16px; display: grid; grid-template-columns: auto auto; gap: 12px; z-index: 4; align-items: end; }
+  .btn { width: 74px; height: 74px; border-radius: 50%; border: 2px solid rgba(255,255,255,.7); background: rgba(20,30,40,.45);
+         color: #fff; font: 700 13px system-ui, sans-serif; display: flex; align-items: center; justify-content: center; text-align: center; }
+  .btn:active { background: rgba(255,255,255,.35); }
+  #bJump { width: 86px; height: 86px; }
+  #bLand { width: 58px; height: 58px; font-size: 11px; grid-column: 1 / span 2; justify-self: end; }
+  .hidden { display: none !important; }
+</style>
+<!-- nipplejs is a classic (UMD) script; it exposes window.nipplejs -->
+<script src="https://cdn.jsdelivr.net/npm/nipplejs@0.10.2/dist/nipplejs.js"></script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+    "cannon-es": "https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="hud">
+  <h1>Gilgit-Baltistan Physics Playground</h1>
+  <p id="help"></p>
+</div>
+<div id="xr"></div>
+<div id="toast"></div>
+<div id="ui">
+  <div id="look"></div>
+  <div id="joy"></div>
+  <div id="btns">
+    <button class="btn" id="bLand">Land-<br>slide</button>
+    <button class="btn" id="bThrow">Throw</button>
+    <button class="btn" id="bJump">Jump</button>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import * as CANNON from 'cannon-es';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { ARButton } from 'three/addons/webxr/ARButton.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+const MODEL_URL = 'model.glb';
+const MODEL_HEIGHT = 1.2;         // metres
+const PED_TOP = 1.05;             // top surface of the pedestal
+const MAX_BALLS = 15;
+const PHONE_SPEED = 5.0;          // m/s
+const VR_SPEED = 1.8;             // m/s (slower = more comfortable)
+const SNAP_ANGLE = THREE.MathUtils.degToRad(30);
+const BALL_R = 0.14;
+
+const isTouch = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+const $ = (id) => document.getElementById(id);
+
+$('help').innerHTML = isTouch
+  ? 'Joystick: walk &nbsp;•&nbsp; Drag right side: look<br>Jump / Throw buttons &nbsp;•&nbsp; Landslide drops rocks'
+  : 'WASD: walk &nbsp;•&nbsp; Drag mouse: look &nbsp;•&nbsp; Wheel: zoom<br>Space: jump &nbsp;•&nbsp; F: throw &nbsp;•&nbsp; R: landslide';
+
+let toastTimer = 0;
+function toast(msg, ms = 2600) {
+  const t = $('toast'); t.textContent = msg; t.style.opacity = 1;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.style.opacity = 0), ms);
+}
+
+// Small seeded random generator so the world looks the same every load
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(1947);
+const rr = (a, b) => a + (b - a) * rand();
+
+// ---------------------------------------------------------------------------
+// Renderer, scene, camera rig
+// ---------------------------------------------------------------------------
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const FOG_COLOR = 0xd6e4ee;
+const skyFog = new THREE.Fog(FOG_COLOR, 90, 520);
+scene.fog = skyFog;
+scene.background = new THREE.Color(FOG_COLOR);
+
+const CAM_FOV = 60;
+const camera = new THREE.PerspectiveCamera(CAM_FOV, window.innerWidth / window.innerHeight, 0.05, 2000);
+const rig = new THREE.Group();          // the camera lives inside this "rig" so it can be moved in XR
+rig.add(camera);
+scene.add(rig);
+
+// Lights
+const hemi = new THREE.HemisphereLight(0xe4f0ff, 0x6b5a45, 1.4);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff1dc, 2.6);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+const sc = sun.shadow.camera;
+sc.left = -26; sc.right = 26; sc.top = 26; sc.bottom = -26; sc.near = 1; sc.far = 140;
+sun.shadow.bias = -0.0005;
+sun.shadow.normalBias = 0.02;
+scene.add(sun, sun.target);
+const SUN_OFFSET = new THREE.Vector3(30, 50, 18);
+
+// ---------------------------------------------------------------------------
+// Sky (gradient dome)
+// ---------------------------------------------------------------------------
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(950, 32, 16),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: {
+      top: { value: new THREE.Color(0x2a66b0) },
+      horizon: { value: new THREE.Color(FOG_COLOR) },
+      bottom: { value: new THREE.Color(0xb8c4cc) },
+    },
+    vertexShader: `varying vec3 vDir;
+      void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `uniform vec3 top; uniform vec3 horizon; uniform vec3 bottom; varying vec3 vDir;
+      void main(){
+        float h = vDir.y;
+        vec3 c = h > 0.0 ? mix(horizon, top, pow(clamp(h,0.0,1.0), 0.55)) : mix(horizon, bottom, clamp(-h*5.0,0.0,1.0));
+        gl_FragColor = vec4(c, 1.0);
+        #include <colorspace_fragment>
+      }`,
+  })
+);
+sky.renderOrder = -1;
+scene.add(sky);
+
+// ---------------------------------------------------------------------------
+// Physics world
+// ---------------------------------------------------------------------------
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
+world.broadphase = new CANNON.SAPBroadphase(world);
+world.allowSleep = true;
+world.solver.iterations = 8;
+world.defaultContactMaterial.friction = 0.45;
+world.defaultContactMaterial.restitution = 0.12;
+
+const G_SCENE = 1, G_PLAYER = 2, G_BALL = 4;
+
+const groundMat = new CANNON.Material('ground');
+const playerMat = new CANNON.Material('player');
+const ballMat = new CANNON.Material('ball');
+world.addContactMaterial(new CANNON.ContactMaterial(playerMat, groundMat, { friction: 0.0, restitution: 0.0 }));
+world.addContactMaterial(new CANNON.ContactMaterial(ballMat, groundMat, { friction: 0.4, restitution: 0.55 }));
+world.addContactMaterial(new CANNON.ContactMaterial(ballMat, ballMat, { friction: 0.3, restitution: 0.7 }));
+world.addContactMaterial(new CANNON.ContactMaterial(groundMat, groundMat, { friction: 0.5, restitution: 0.1 }));
+
+// Infinite ground plane at y = 0 (this is the real floor in AR)
+const groundBody = new CANNON.Body({ type: CANNON.Body.STATIC, material: groundMat, shape: new CANNON.Plane() });
+groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+world.addBody(groundBody);
+
+const dynamics = [];   // { mesh, body }
+function addDynamic(mesh, body) {
+  body.material = body.material || groundMat;
+  body.allowSleep = true;
+  body.sleepSpeedLimit = 0.22;
+  body.sleepTimeLimit = 0.6;
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  mesh.position.copy(body.position);
+  mesh.quaternion.copy(body.quaternion);
+  scene.add(mesh);
+  world.addBody(body);
+  const d = { mesh, body };
+  dynamics.push(d);
+  return d;
+}
+function removeDynamic(d) {
+  world.removeBody(d.body);
+  scene.remove(d.mesh);
+  const i = dynamics.indexOf(d);
+  if (i >= 0) dynamics.splice(i, 1);
+}
+
+// Makes a low-poly geometry look like a rough rock (shared vertices move together)
+function roughen(geo, amount, seed, flatten = 1) {
+  const r = mulberry32(seed);
+  const p = geo.attributes.position;
+  const map = new Map();
+  for (let i = 0; i < p.count; i++) {
+    const key = `${p.getX(i).toFixed(3)},${p.getY(i).toFixed(3)},${p.getZ(i).toFixed(3)}`;
+    if (!map.has(key)) map.set(key, 1 + (r() - 0.5) * 2 * amount);
+    const k = map.get(key);
+    p.setXYZ(i, p.getX(i) * k, p.getY(i) * k * flatten, p.getZ(i) * k);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// ---------------------------------------------------------------------------
+// Ground, AR shadow catcher
+// ---------------------------------------------------------------------------
+const ground = (() => {
+  const g = new THREE.PlaneGeometry(900, 900, 90, 90);
+  g.rotateX(-Math.PI / 2);
+  const p = g.attributes.position;
+  const col = new THREE.Color(), colors = [];
+  const grass = new THREE.Color(0x6e9a46), wheat = new THREE.Color(0xc9b25a), dust = new THREE.Color(0x9d8b6b), dark = new THREE.Color(0x587a3a);
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), z = p.getZ(i), d = Math.hypot(x, z);
+    const n = Math.sin(x * 0.11) * Math.cos(z * 0.09) + Math.sin((x + z) * 0.05) * 0.6;
+    col.copy(n > 0.55 ? wheat : n < -0.6 ? dark : grass);
+    col.lerp(dust, THREE.MathUtils.smoothstep(d, 70, 160));
+    colors.push(col.r, col.g, col.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const m = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true }));
+  m.receiveShadow = true;
+  scene.add(m);
+  return m;
+})();
+
+// Invisible floor that only shows shadows (used in AR so objects feel grounded)
+const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(60, 60).rotateX(-Math.PI / 2), new THREE.ShadowMaterial({ opacity: 0.35 }));
+shadowCatcher.position.y = 0.002;
+shadowCatcher.receiveShadow = true;
+shadowCatcher.visible = false;
+scene.add(shadowCatcher);
+
+// ---------------------------------------------------------------------------
+// Decorations: mountains, village, fort, lake, trees (all static, no physics)
+// ---------------------------------------------------------------------------
+const deco = new THREE.Group();
+scene.add(deco);
+
+function makeMountain(o) {
+  const r = mulberry32(o.seed);
+  const g = new THREE.ConeGeometry(o.r, o.h, o.seg || 11, o.hs || 7, true);
+  g.translate(0, o.h / 2, 0);
+  const p = g.attributes.position;
+  const ph = r() * 100, rough = o.rough ?? 0.28, skew = o.skew ?? (r() - 0.5) * 0.5;
+  for (let i = 0; i < p.count; i++) {
+    let x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const t = y / o.h;
+    if (t < 0.999) {
+      const a = Math.atan2(z, x);
+      const n = Math.sin(a * 3 + ph) * 0.5 + Math.sin(a * 7 + ph * 1.7 + y * 0.05) * 0.3 + Math.sin(y * 0.09 + ph * 2.3) * 0.2;
+      const k = 1 + rough * n * (0.35 + 0.65 * (1 - t));
+      x *= k; z *= k;
+      if (t > 0.01) y += n * o.h * 0.035;
+    }
+    x += skew * t * o.r * 0.35;
+    p.setXYZ(i, x, y, z);
+  }
+  const ng = g.toNonIndexed();
+  ng.deleteAttribute('uv');
+  ng.computeVertexNormals();
+  // Colour each triangle by height: scrub -> rock -> snow
+  const pp = ng.attributes.position, colors = new Float32Array(pp.count * 3), c = new THREE.Color();
+  const snowLine = o.snow ?? 0.62;
+  for (let i = 0; i < pp.count; i += 3) {
+    const t = (pp.getY(i) + pp.getY(i + 1) + pp.getY(i + 2)) / 3 / o.h;
+    const v = r();
+    if (t > snowLine + (v - 0.5) * 0.08) c.setHex(v > 0.25 ? 0xf3f6fa : 0xdde4ec);
+    else if (t < 0.12) c.setHex(v > 0.5 ? 0x7a7650 : 0x8b7c5c);
+    else c.setHex(v > 0.66 ? 0x6b5f55 : v > 0.33 ? 0x857767 : 0x9c8b78);
+    for (let k = 0; k < 3; k++) { colors[(i + k) * 3] = c.r; colors[(i + k) * 3 + 1] = c.g; colors[(i + k) * 3 + 2] = c.b; }
+  }
+  ng.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  ng.translate(o.x, 0, o.z);
+  return ng;
+}
+
+const mountainGeos = [];
+// Ring of Karakoram peaks around the valley
+for (let i = 0; i < 26; i++) {
+  const a = (i / 26) * Math.PI * 2 + rr(-0.08, 0.08);
+  const d = rr(175, 245);
+  mountainGeos.push(makeMountain({ x: Math.sin(a) * d, z: Math.cos(a) * d, r: rr(45, 85), h: rr(60, 140), seed: 100 + i }));
+}
+// Rakaposhi (north)
+mountainGeos.push(makeMountain({ x: 10, z: -290, r: 120, h: 230, seed: 7, snow: 0.42, seg: 14, hs: 9, rough: 0.22 }));
+// Passu Cones (cathedral-like spikes, north-east)
+for (let i = 0; i < 7; i++) {
+  mountainGeos.push(makeMountain({ x: 160 + i * 14 + rr(-3, 3), z: -150 - i * 7, r: rr(10, 16), h: rr(75, 110), seed: 300 + i, snow: 0.78, seg: 7, hs: 5, rough: 0.12, skew: 0 }));
+}
+// Ladyfinger peak (thin needle)
+mountainGeos.push(makeMountain({ x: 105, z: -215, r: 9, h: 125, seed: 51, snow: 0.86, seg: 7, hs: 6, rough: 0.1, skew: 0 }));
+// Hill behind the rockfall slope
+mountainGeos.push(makeMountain({ x: 0, z: -88, r: 42, h: 46, seed: 77, snow: 2, rough: 0.2 }));
+// Hill under Baltit Fort is built separately below
+const mountains = new THREE.Mesh(mergeGeometries(mountainGeos), new THREE.MeshLambertMaterial({ vertexColors: true }));
+mountains.receiveShadow = false;
+deco.add(mountains);
+
+// Text labels for famous places
+function makeLabel(text, sub, x, y, z, scale) {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 128;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(6, 10, 500, 108, 24); else ctx.rect(6, 10, 500, 108); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+  ctx.font = 'bold 48px system-ui, sans-serif'; ctx.fillText(text, 256, sub ? 62 : 82);
+  if (sub) { ctx.font = '30px system-ui, sans-serif'; ctx.fillText(sub, 256, 102); }
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, fog: false, depthWrite: false, transparent: true }));
+  s.scale.set(scale, scale / 4, 1);
+  s.position.set(x, y, z);
+  deco.add(s);
+}
+makeLabel('Rakaposhi', '7,788 m', 10, 255, -290, 70);
+makeLabel('Passu Cones', 'Upper Hunza', 200, 125, -170, 55);
+makeLabel('Ladyfinger Peak', 'Bublimotin', 105, 145, -215, 50);
+makeLabel('Attabad Lake', '', -55, 9, -12, 18);
+makeLabel('Baltit Fort', 'Karimabad', 55, 24, -52, 18);
+
+// Attabad Lake (turquoise water, decoration only)
+const lake = new THREE.Mesh(
+  new THREE.CircleGeometry(24, 48).rotateX(-Math.PI / 2),
+  new THREE.MeshPhongMaterial({ color: 0x1fb8c0, specular: 0xaaffff, shininess: 90, transparent: true, opacity: 0.88, polygonOffset: true, polygonOffsetFactor: -2 })
+);
+lake.position.set(-55, 0.03, -12);
+lake.scale.set(1.25, 1, 0.8);
+deco.add(lake);
+
+// Baltit Fort on its hill
+const M = {
+  stone: new THREE.MeshLambertMaterial({ color: 0x9a8f7f }),
+  wall: new THREE.MeshLambertMaterial({ color: 0xe9dfca }),
+  wood: new THREE.MeshLambertMaterial({ color: 0x5b4630 }),
+  dark: new THREE.MeshLambertMaterial({ color: 0x2d241c }),
+  hill: new THREE.MeshLambertMaterial({ color: 0x8f7c5e }),
+};
+function box(w, h, d, mat, x, y, z, parent = deco, ry = 0) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z); m.rotation.y = ry;
+  parent.add(m);
+  return m;
+}
+(() => {
+  const fort = new THREE.Group();
+  fort.position.set(55, 0, -52);
+  fort.rotation.y = -0.5;
+  deco.add(fort);
+  const hill = new THREE.Mesh(roughen(new THREE.CylinderGeometry(9, 17, 8, 12, 2), 0.03, 9), M.hill);
+  hill.position.y = 4; fort.add(hill);
+  box(8, 3.6, 6, M.wall, 0, 9.8, 0, fort);
+  box(8.4, 0.3, 6.4, M.wood, 0, 11.7, 0, fort);
+  box(5, 2.6, 4, M.wall, -0.8, 13.1, -0.3, fort);
+  box(5.4, 0.3, 4.4, M.wood, -0.8, 14.5, -0.3, fort);
+  box(2.2, 3.4, 2.2, M.wall, 2.2, 13.5, 1.2, fort);       // watch tower
+  box(2.6, 0.3, 2.6, M.wood, 2.2, 15.3, 1.2, fort);
+  box(3.2, 1.4, 0.6, M.wood, -1.5, 13.1, 1.9, fort);      // wooden balcony
+  for (let i = 0; i < 5; i++) box(0.5, 0.8, 0.1, M.dark, -3 + i * 1.5, 10.2, 3.02, fort);
+})();
+
+// Village houses: stone walls with flat timber roofs
+function house(x, z, ry, w, d) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.rotation.y = ry; deco.add(g);
+  const walls = box(w, 2.4, d, M.stone, 0, 1.2, 0, g); walls.castShadow = true;
+  box(w + 0.5, 0.28, d + 0.5, M.wood, 0, 2.54, 0, g);
+  box(w * 0.5, 0.25, d * 0.5, M.wood, 0, 2.8, 0, g);
+  box(0.8, 1.6, 0.06, M.dark, 0, 0.8, d / 2 + 0.03, g);
+  box(0.55, 0.5, 0.06, M.dark, w * 0.3, 1.6, d / 2 + 0.03, g);
+}
+[
+  [-30, 18, 0.3, 5, 4], [-36, 28, -0.2, 6, 4.5], [-24, 34, 0.8, 4.5, 4], [30, 22, -0.6, 5, 4],
+  [38, 12, -1.2, 6, 5], [26, 36, 0.4, 4.5, 4], [-40, 46, 0.1, 5, 4], [44, 40, -0.9, 5.5, 4.5],
+  [-20, -32, 2.6, 5, 4], [22, -30, -2.9, 5, 4.2],
+].forEach(h => house(...h));
+
+// Dry-stone field walls
+[[0, 26, 40, 0], [-26, 0, 30, Math.PI / 2], [26, 0, 30, Math.PI / 2]].forEach(([x, z, len, ry]) => {
+  const w = box(len, 0.6, 0.5, M.stone, x, 0.3, z, deco, ry);
+  w.receiveShadow = true;
+});
+
+// Trees: Lombardy poplars and blossoming apricot trees (instanced for speed)
+function blocked(x, z) {
+  const d = Math.hypot(x, z);
+  if (d < 26) return true;                                         // keep play area open
+  if (Math.hypot((x + 55) / 1.25, (z + 12) / 0.8) < 27) return true; // lake
+  if (Math.hypot(x - 55, z + 52) < 19) return true;                 // fort hill
+  if (Math.abs(x) < 20 && z < -22 && z > -95) return true;          // rockfall slope
+  return false;
+}
+function scatter(n, minR, maxR) {
+  const pts = [];
+  let guard = 0;
+  while (pts.length < n && guard++ < n * 40) {
+    const a = rand() * Math.PI * 2, d = rr(minR, maxR);
+    const x = Math.sin(a) * d, z = Math.cos(a) * d;
+    if (!blocked(x, z)) pts.push([x, z]);
+  }
+  return pts;
+}
+(() => {
+  const dummy = new THREE.Object3D();
+  // Poplars
+  const pts = scatter(80, 28, 110);
+  const trunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.12, 0.18, 2, 5).translate(0, 1, 0), M.wood, pts.length);
+  const crown = new THREE.InstancedMesh(new THREE.ConeGeometry(0.9, 7, 7).translate(0, 5, 0), new THREE.MeshLambertMaterial({ color: 0xffffff }), pts.length);
+  const cc = new THREE.Color();
+  pts.forEach(([x, z], i) => {
+    const s = rr(0.8, 1.35);
+    dummy.position.set(x, 0, z); dummy.scale.set(s, s, s); dummy.rotation.y = rand() * 6; dummy.updateMatrix();
+    trunk.setMatrixAt(i, dummy.matrix); crown.setMatrixAt(i, dummy.matrix);
+    crown.setColorAt(i, cc.setHSL(0.24 + rr(-0.03, 0.05), 0.45, rr(0.25, 0.36)));
+  });
+  deco.add(trunk, crown);
+  // Apricot trees in blossom
+  const ap = scatter(36, 28, 75);
+  const atrunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.14, 0.22, 1.6, 5).translate(0, 0.8, 0), M.wood, ap.length);
+  const acrown = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1.5, 0).translate(0, 2.4, 0), new THREE.MeshLambertMaterial({ color: 0xffffff }), ap.length);
+  ap.forEach(([x, z], i) => {
+    const s = rr(0.8, 1.2);
+    dummy.position.set(x, 0, z); dummy.scale.set(s, s * rr(0.85, 1.1), s); dummy.rotation.y = rand() * 6; dummy.updateMatrix();
+    atrunk.setMatrixAt(i, dummy.matrix); acrown.setMatrixAt(i, dummy.matrix);
+    acrown.setColorAt(i, cc.setHex(rand() > 0.5 ? 0xf6c6d4 : 0xfbe6ec));
+  });
+  deco.add(atrunk, acrown);
+})();
+
+// ---------------------------------------------------------------------------
+// Rockfall slope ("falling mountains"): static ramp + a pool of boulders
+// ---------------------------------------------------------------------------
+const RAMP_ANGLE = THREE.MathUtils.degToRad(25);
+const rampBody = new CANNON.Body({ type: CANNON.Body.STATIC, material: groundMat, shape: new CANNON.Box(new CANNON.Vec3(15, 0.5, 20)) });
+rampBody.position.set(0, 7.95, -46);
+rampBody.quaternion.setFromEuler(RAMP_ANGLE, 0, 0);
+world.addBody(rampBody);
+const rampMesh = new THREE.Mesh(new THREE.BoxGeometry(30, 1, 40), new THREE.MeshLambertMaterial({ color: 0x8e8272 }));
+rampMesh.position.copy(rampBody.position);
+rampMesh.quaternion.copy(rampBody.quaternion);
+rampMesh.receiveShadow = true;
+deco.add(rampMesh);
+
+const rockMat = new THREE.MeshLambertMaterial({ color: 0x7d7166 });
+const rocks = [];
+for (let i = 0; i < 8; i++) {
+  const r = rr(0.7, 1.25);
+  const mesh = new THREE.Mesh(roughen(new THREE.IcosahedronGeometry(r, 0), 0.22, 500 + i, 0.92), rockMat);
+  const body = new CANNON.Body({ mass: r * r * r * 60, shape: new CANNON.Sphere(r * 0.9), position: new CANNON.Vec3(-12 + i * 3.4, r, -24 - (i % 2) * 2.5), angularDamping: 0.35, linearDamping: 0.02 });
+  rocks.push(addDynamic(mesh, body));
+}
+let rockIndex = 0;
+function dropRock(d) {
+  const b = d.body;
+  b.position.set(rr(-10, 10), rr(21, 25), rr(-62, -56));
+  b.velocity.set(rr(-1, 1), 0, rr(1, 3));
+  b.angularVelocity.set(rr(-2, 2), rr(-2, 2), rr(-2, 2));
+  b.wakeUp();
+}
+function landslide() {
+  rocks.forEach((d, i) => setTimeout(() => dropRock(d), i * 180));
+  toast('Landslide! Rocks are falling from the slope');
+}
+
+// ---------------------------------------------------------------------------
+// Physics props around the pedestal
+// ---------------------------------------------------------------------------
+// Boulders
+const boulderMat = new THREE.MeshLambertMaterial({ color: 0x8a8076 });
+[[9, 4], [-10, 7], [12, -9], [-13, -10], [3, -13], [-4, 14], [15, 2], [-16, 1], [8, 15], [-9, -16]].forEach(([x, z], i) => {
+  const r = rr(0.35, 0.7);
+  const mesh = new THREE.Mesh(roughen(new THREE.DodecahedronGeometry(r, 0), 0.18, 40 + i, 0.92), boulderMat);
+  addDynamic(mesh, new CANNON.Body({ mass: r * r * r * 70, shape: new CANNON.Sphere(r * 0.92), position: new CANNON.Vec3(x, r + 0.02, z), angularDamping: 0.3 }));
+});
+
+// Dry-stone wall that can be knocked down
+const blockMat = new THREE.MeshLambertMaterial({ color: 0xa3998a });
+const blockGeo = new THREE.BoxGeometry(0.7, 0.35, 0.35);
+for (let L = 0; L < 4; L++) {
+  for (let i = 0; i < 4; i++) {
+    const x = -8 + i * 0.72 + (L % 2 ? 0.36 : 0);
+    addDynamic(new THREE.Mesh(blockGeo, blockMat),
+      new CANNON.Body({ mass: 5, shape: new CANNON.Box(new CANNON.Vec3(0.35, 0.175, 0.175)), position: new CANNON.Vec3(x, 0.176 + L * 0.352, -3) }));
+  }
+}
+
+// Log pile (cannon-es cylinders run along Y, so we turn them onto their side)
+const logMat = new THREE.MeshLambertMaterial({ color: 0x7a5434 });
+const logGeo = new THREE.CylinderGeometry(0.18, 0.18, 2.2, 8);
+[[-0.37, 0.18], [0, 0.18], [0.37, 0.18], [-0.185, 0.5], [0.185, 0.5], [0, 0.82]].forEach(([dx, y]) => {
+  const body = new CANNON.Body({ mass: 10, shape: new CANNON.Cylinder(0.18, 0.18, 2.2, 8), position: new CANNON.Vec3(7 + dx, y + 0.01, -3), angularDamping: 0.2 });
+  body.quaternion.setFromEuler(Math.PI / 2, 0, 0);
+  addDynamic(new THREE.Mesh(logGeo, logMat), body);
+});
+
+// Apricot crates
+const crateTex = (() => {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+  const c = cv.getContext('2d');
+  c.fillStyle = '#b07a43'; c.fillRect(0, 0, 64, 64);
+  c.fillStyle = '#7d5128'; for (let y = 0; y < 64; y += 16) c.fillRect(0, y, 64, 3);
+  c.strokeStyle = '#5e3c1c'; c.lineWidth = 6; c.strokeRect(3, 3, 58, 58);
+  c.fillStyle = '#f39a2c'; c.beginPath(); c.arc(32, 32, 9, 0, Math.PI * 2); c.fill();
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const crateMat = new THREE.MeshLambertMaterial({ map: crateTex });
+const crateGeo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+[[-0.52, 0.25], [0, 0.25], [0.52, 0.25], [-0.26, 0.75], [0.26, 0.75], [0, 1.25]].forEach(([dx, y]) => {
+  addDynamic(new THREE.Mesh(crateGeo, crateMat),
+    new CANNON.Body({ mass: 3, shape: new CANNON.Box(new CANNON.Vec3(0.25, 0.25, 0.25)), position: new CANNON.Vec3(5 + dx, y + 0.01, 7) }));
+});
+
+// ---------------------------------------------------------------------------
+// Pedestal + user model
+// ---------------------------------------------------------------------------
+const pedestal = new THREE.Group();
+{
+  const base = new THREE.Mesh(roughen(new THREE.CylinderGeometry(1.0, 1.1, 0.9, 12), 0.03, 11), M.stone);
+  base.position.y = 0.45;
+  const top = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.15, 0.15, 16), M.wall);
+  top.position.y = 0.975;
+  base.castShadow = top.castShadow = true;
+  base.receiveShadow = top.receiveShadow = true;
+  pedestal.add(base, top);
+  scene.add(pedestal);
+  const pb = new CANNON.Body({ type: CANNON.Body.STATIC, material: groundMat });
+  pb.addShape(new CANNON.Cylinder(1.05, 1.1, 0.9, 12), new CANNON.Vec3(0, 0.45, 0));
+  pb.addShape(new CANNON.Cylinder(1.15, 1.15, 0.15, 12), new CANNON.Vec3(0, 0.975, 0));
+  world.addBody(pb);
+}
+
+let placeholder = null;
+function showPlaceholder() {
+  placeholder = new THREE.Mesh(new THREE.OctahedronGeometry(0.4, 0), new THREE.MeshPhongMaterial({ color: 0x31c6c9, emissive: 0x0a3a40, shininess: 80, flatShading: true }));
+  placeholder.position.y = PED_TOP + 0.55;
+  placeholder.castShadow = true;
+  scene.add(placeholder);
+}
+
+const draco = new DRACOLoader();
+draco.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/gltf/');
+const gltfLoader = new GLTFLoader();
+gltfLoader.setDRACOLoader(draco);
+gltfLoader.load(MODEL_URL, (gltf) => {
+  const model = gltf.scene;
+  model.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  // Scale to the target height, centre on the pedestal, rest its feet on the top
+  let box3 = new THREE.Box3().setFromObject(model);
+  const size = box3.getSize(new THREE.Vector3());
+  if (size.y > 0) model.scale.multiplyScalar(MODEL_HEIGHT / size.y);
+  box3 = new THREE.Box3().setFromObject(model);
+  const center = box3.getCenter(new THREE.Vector3());
+  model.position.x -= center.x;
+  model.position.z -= center.z;
+  model.position.y += PED_TOP - box3.min.y;
+  scene.add(model);
+  // Simple static collider so balls bounce off the model
+  box3 = new THREE.Box3().setFromObject(model);
+  const half = box3.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+  const c = box3.getCenter(new THREE.Vector3());
+  const mb = new CANNON.Body({ type: CANNON.Body.STATIC, material: groundMat, shape: new CANNON.Box(new CANNON.Vec3(Math.max(half.x, 0.05), Math.max(half.y, 0.05), Math.max(half.z, 0.05))) });
+  mb.position.set(c.x, c.y, c.z);
+  world.addBody(mb);
+}, undefined, (err) => {
+  console.warn('model.glb could not be loaded, showing a placeholder instead.', err);
+  showPlaceholder();
+  toast('model.glb not found - showing a placeholder');
+});
+
+// ---------------------------------------------------------------------------
+// Player (third person)
+// ---------------------------------------------------------------------------
+const player = new THREE.Group();
+const legs = [];
+{
+  const skin = new THREE.MeshLambertMaterial({ color: 0xc69c7a });
+  const cloth = new THREE.MeshLambertMaterial({ color: 0xd9cdb4 });      // shalwar kameez
+  const vest = new THREE.MeshLambertMaterial({ color: 0x3b3f4a });       // waistcoat
+  const hat = new THREE.MeshLambertMaterial({ color: 0xcbb89a });        // pakol (Chitrali/Gilgiti cap)
+  for (const s of [-1, 1]) {
+    const hip = new THREE.Group(); hip.position.set(0.11 * s, 0.82, 0);
+    const leg = new THREE.Mesh(new THREE.CapsuleGeometry(0.09, 0.62, 3, 8), cloth);
+    leg.position.y = -0.4; hip.add(leg); player.add(hip); legs.push(hip);
+  }
+  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 0.45, 4, 10), cloth); torso.position.y = 1.12;
+  const vestM = new THREE.Mesh(new THREE.CylinderGeometry(0.235, 0.235, 0.42, 10, 1, true), vest); vestM.position.y = 1.18;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.15, 14, 10), skin); head.position.y = 1.56;
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.09, 14), hat); cap.position.y = 1.68;
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.155, 0.045, 6, 16), hat); rim.rotation.x = Math.PI / 2; rim.position.y = 1.64;
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(0.03, 6, 4), skin); nose.position.set(0, 1.55, -0.15);
+  player.add(torso, vestM, head, cap, rim, nose);
+  player.traverse(o => { if (o.isMesh) o.castShadow = true; });
+}
+scene.add(player);
+
+// Two stacked spheres: feet/legs and chest. Body origin = lower sphere centre (feet + 0.4)
+const playerBody = new CANNON.Body({ mass: 70, material: playerMat, fixedRotation: true, allowSleep: false, collisionFilterGroup: G_PLAYER, collisionFilterMask: G_SCENE });
+playerBody.addShape(new CANNON.Sphere(0.4), new CANNON.Vec3(0, 0, 0));
+playerBody.addShape(new CANNON.Sphere(0.3), new CANNON.Vec3(0, 0.85, 0));
+playerBody.position.set(0, 0.6, 7);
+playerBody.linearDamping = 0.0;
+world.addBody(playerBody);
+
+// ---------------------------------------------------------------------------
+// Balls
+// ---------------------------------------------------------------------------
+const balls = [];
+const ballGeo = new THREE.SphereGeometry(BALL_R, 16, 12);
+const ballColors = [0xe63946, 0xffb703, 0x2a9d8f, 0x3a86ff, 0xf72585, 0xffffff];
+const ballMats = ballColors.map(c => new THREE.MeshPhongMaterial({ color: c, shininess: 60 }));
+function spawnBall(pos, vel) {
+  if (balls.length >= MAX_BALLS) removeDynamic(balls.shift());   // remove the oldest
+  const body = new CANNON.Body({
+    mass: 0.45, material: ballMat, shape: new CANNON.Sphere(BALL_R), position: new CANNON.Vec3(pos.x, pos.y, pos.z),
+    linearDamping: 0.05, angularDamping: 0.25, collisionFilterGroup: G_BALL, collisionFilterMask: G_SCENE | G_BALL,
+  });
+  body.velocity.set(vel.x, vel.y, vel.z);
+  const d = addDynamic(new THREE.Mesh(ballGeo, ballMats[Math.floor(Math.random() * ballMats.length)]), body);
+  balls.push(d);
+}
+
+// ---------------------------------------------------------------------------
+// Phone / desktop controls
+// ---------------------------------------------------------------------------
+let camYaw = 0, camPitch = 0.32, camDist = 5.2;
+let joyX = 0, joyY = 0, jumpRequested = false;
+const keys = {};
+
+if (!isTouch) { $('joy').classList.add('hidden'); $('look').classList.add('full'); }
+
+if (isTouch && window.nipplejs) {
+  const joy = window.nipplejs.create({ zone: $('joy'), mode: 'static', position: { left: '90px', bottom: '90px' }, color: 'white', size: 120, restOpacity: 0.6 });
+  joy.on('move', (e, d) => {
+    if (!d || !d.vector) return;
+    const f = Math.min(d.force, 1);
+    joyX = d.vector.x * f; joyY = d.vector.y * f;
+  });
+  joy.on('end', () => { joyX = 0; joyY = 0; });
+} else if (isTouch) {
+  console.warn('nipplejs failed to load; joystick disabled.');
+}
+
+// Drag to rotate the camera
+const look = $('look');
+let lookId = null, lastX = 0, lastY = 0;
+look.addEventListener('pointerdown', (e) => {
+  if (lookId !== null) return;
+  lookId = e.pointerId; lastX = e.clientX; lastY = e.clientY;
+  look.setPointerCapture(e.pointerId);
+});
+look.addEventListener('pointermove', (e) => {
+  if (e.pointerId !== lookId) return;
+  camYaw -= (e.clientX - lastX) * 0.006;
+  camPitch = THREE.MathUtils.clamp(camPitch + (e.clientY - lastY) * 0.005, -0.3, 1.25);
+  lastX = e.clientX; lastY = e.clientY;
+});
+const endLook = (e) => { if (e.pointerId === lookId) lookId = null; };
+look.addEventListener('pointerup', endLook);
+look.addEventListener('pointercancel', endLook);
+window.addEventListener('wheel', (e) => { camDist = THREE.MathUtils.clamp(camDist + e.deltaY * 0.004, 2.5, 12); }, { passive: true });
+
+function bindButton(id, fn) {
+  $(id).addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); fn(); });
+}
+bindButton('bJump', () => (jumpRequested = true));
+bindButton('bThrow', () => throwFromPlayer());
+bindButton('bLand', () => landslide());
+
+window.addEventListener('keydown', (e) => {
+  if (xrMode !== 'phone') return;
+  keys[e.code] = true;
+  if (e.code === 'Space') { e.preventDefault(); jumpRequested = true; }
+  if (e.code === 'KeyF' && !e.repeat) throwFromPlayer();
+  if (e.code === 'KeyR' && !e.repeat) landslide();
+});
+window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _v3 = new THREE.Vector3();
+const _q = new THREE.Quaternion();
+
+function throwFromPlayer() {
+  if (xrMode !== 'phone') return;
+  const fwd = _v1.set(-Math.sin(camYaw), 0, -Math.cos(camYaw));
+  const dir = camera.getWorldDirection(_v2);
+  dir.y = Math.max(dir.y + 0.25, 0.08);
+  dir.normalize();
+  const p = playerBody.position;
+  const start = _v3.set(p.x + fwd.x * 0.6, p.y + 1.0, p.z + fwd.z * 0.6);
+  spawnBall(start, {
+    x: dir.x * 14 + playerBody.velocity.x * 0.5,
+    y: dir.y * 14,
+    z: dir.z * 14 + playerBody.velocity.z * 0.5,
+  });
+}
+
+// Ground check: short ray down from the lower sphere centre
+const rayResult = new CANNON.RaycastResult();
+let lastGrounded = 0;
+function isGrounded(now) {
+  const p = playerBody.position;
+  rayResult.reset();
+  const hit = world.raycastClosest(new CANNON.Vec3(p.x, p.y, p.z), new CANNON.Vec3(p.x, p.y - 0.56, p.z),
+    { collisionFilterMask: G_SCENE, skipBackfaces: true }, rayResult);
+  if (hit) lastGrounded = now;
+  return now - lastGrounded < 0.12;   // small "coyote time"
+}
+
+let walkPhase = 0;
+function updatePhone(dt, now) {
+  let mx = joyX + ((keys.KeyD || keys.ArrowRight) ? 1 : 0) - ((keys.KeyA || keys.ArrowLeft) ? 1 : 0);
+  let my = joyY + ((keys.KeyW || keys.ArrowUp) ? 1 : 0) - ((keys.KeyS || keys.ArrowDown) ? 1 : 0);
+  const len = Math.hypot(mx, my);
+  if (len > 1) { mx /= len; my /= len; }
+
+  const fx = -Math.sin(camYaw), fz = -Math.cos(camYaw);   // camera forward on the ground
+  const rx = Math.cos(camYaw), rz = -Math.sin(camYaw);    // camera right
+  const tx = (fx * my + rx * mx) * PHONE_SPEED;
+  const tz = (fz * my + rz * mx) * PHONE_SPEED;
+
+  const grounded = isGrounded(now);
+  const k = Math.min(1, (grounded ? 12 : 3) * dt);
+  const v = playerBody.velocity;
+  v.x += (tx - v.x) * k;
+  v.z += (tz - v.z) * k;
+
+  if (jumpRequested && grounded) { v.y = 6.2; lastGrounded = -1; }
+  jumpRequested = false;
+
+  // Face the walking direction
+  const speed = Math.hypot(v.x, v.z);
+  if (speed > 0.3) {
+    const target = Math.atan2(-v.x, -v.z);
+    let diff = target - player.rotation.y;
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+    player.rotation.y += diff * Math.min(1, 12 * dt);
+  }
+  walkPhase += speed * dt * 2.2;
+  const swing = grounded ? Math.sin(walkPhase) * Math.min(speed / PHONE_SPEED, 1) * 0.7 : 0.35;
+  legs[0].rotation.x = swing; legs[1].rotation.x = -swing;
+}
+
+const camTarget = new THREE.Vector3();
+function updatePhoneCamera(dt) {
+  const p = playerBody.interpolatedPosition;
+  player.position.set(p.x, p.y - 0.4, p.z);
+  camTarget.lerp(_v1.set(p.x, p.y + 0.95, p.z), Math.min(1, 14 * dt));
+  const cp = Math.cos(camPitch);
+  camera.position.set(
+    camTarget.x + Math.sin(camYaw) * cp * camDist,
+    Math.max(0.3, camTarget.y + Math.sin(camPitch) * camDist),
+    camTarget.z + Math.cos(camYaw) * cp * camDist
+  );
+  camera.lookAt(camTarget);
+}
+
+// ---------------------------------------------------------------------------
+// WebXR: buttons, controllers, mode switching
+// ---------------------------------------------------------------------------
+let xrMode = 'phone';           // 'phone' | 'vr' | 'ar'
+let pendingMode = null;
+let snapReady = true, aWasPressed = false;
+let rigVy = 0, rigGrounded = true;
+const lastHead = new THREE.Vector3();
+const prevBodyPos = new THREE.Vector3();
+
+async function addXRButtons() {
+  if (!navigator.xr) return;
+  const box = $('xr');
+  const wrap = (btn, mode) => {
+    const s = document.createElement('span');
+    // Capture phase runs before the button's own click handler
+    s.addEventListener('click', () => {
+      pendingMode = mode;
+      if (!renderer.xr.isPresenting) renderer.xr.setReferenceSpaceType('local-floor');
+    }, true);
+    s.appendChild(btn);
+    box.appendChild(s);
+  };
+  try {
+    if (await navigator.xr.isSessionSupported('immersive-vr')) wrap(VRButton.createButton(renderer), 'vr');
+  } catch (e) { /* not supported */ }
+  try {
+    if (await navigator.xr.isSessionSupported('immersive-ar')) wrap(ARButton.createButton(renderer, { optionalFeatures: ['local-floor'] }), 'ar');
+  } catch (e) { /* not supported */ }
+}
+addXRButtons();
+
+// Controllers: a small sphere and a short pointer line on each
+const controllers = [];
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  const marker = new THREE.Group();
+  marker.add(new THREE.Mesh(new THREE.SphereGeometry(0.035, 16, 12), new THREE.MeshBasicMaterial({ color: i === 0 ? 0x4cc9f0 : 0xffa94d })));
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -0.35)]),
+    new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.6 }));
+  marker.add(line);
+  marker.visible = false;
+  c.add(marker);
+  c.userData.marker = marker;
+  c.addEventListener('connected', (e) => {
+    c.userData.source = e.data;
+    marker.visible = e.data.targetRayMode === 'tracked-pointer';
+  });
+  c.addEventListener('disconnected', () => { c.userData.source = null; marker.visible = false; });
+  // Quest trigger: throw as soon as it is pulled
+  c.addEventListener('selectstart', () => {
+    if (c.userData.source && c.userData.source.targetRayMode === 'tracked-pointer') throwFromController(c);
+  });
+  // Phone AR: a screen tap fires "select" with the tap ray
+  c.addEventListener('select', () => {
+    if (c.userData.source && c.userData.source.targetRayMode === 'screen') throwFromController(c);
+  });
+  rig.add(c);
+  controllers.push(c);
+}
+
+function throwFromController(c) {
+  if (xrMode === 'phone') return;
+  const pos = c.getWorldPosition(_v1);
+  const dir = _v2.set(0, 0, -1).applyQuaternion(c.getWorldQuaternion(_q)).normalize();
+  const speed = xrMode === 'ar' ? 9 : 12;
+  spawnBall(_v3.copy(pos).addScaledVector(dir, 0.12), { x: dir.x * speed, y: dir.y * speed, z: dir.z * speed });
+}
+
+function setWorldForAR(isAR) {
+  sky.visible = !isAR;
+  ground.visible = !isAR;
+  deco.visible = !isAR;
+  shadowCatcher.visible = isAR;
+  scene.background = isAR ? null : new THREE.Color(FOG_COLOR);
+  scene.fog = isAR ? null : skyFog;
+  // The rockfall slope is scenery, so it disappears (and stops colliding) in AR
+  if (isAR) { if (rampBody.world) world.removeBody(rampBody); }
+  else if (!rampBody.world) world.addBody(rampBody);
+}
+
+renderer.xr.addEventListener('sessionstart', () => {
+  const session = renderer.xr.getSession();
+  let mode = pendingMode;
+  if (!mode) mode = (session.environmentBlendMode && session.environmentBlendMode !== 'opaque') ? 'ar' : 'vr';
+  pendingMode = null;
+  xrMode = mode;
+
+  $('ui').classList.add('hidden');
+  $('hud').classList.add('hidden');
+  player.visible = false;
+  rigVy = 0; rigGrounded = true; snapReady = true; aWasPressed = false;
+
+  // The player body follows your head and can push things around
+  playerBody.type = CANNON.Body.KINEMATIC;
+  playerBody.velocity.set(0, 0, 0);
+  playerBody.updateMassProperties();
+
+  if (mode === 'vr') {
+    const p = playerBody.position;
+    rig.position.set(p.x, 0, p.z);
+    rig.rotation.set(0, camYaw, 0);     // face where the phone camera was looking
+    setWorldForAR(false);
+  } else {
+    // AR: stand 3.5 m in front of the pedestal, objects rest on your real floor
+    rig.position.set(0, 0, 3.5);
+    rig.rotation.set(0, 0, 0);
+    setWorldForAR(true);
+    // ARButton forces the 'local' space; switch to 'local-floor' so y = 0 is the real floor
+    session.requestReferenceSpace('local-floor')
+      .then((space) => renderer.xr.setReferenceSpace(space))
+      .catch(() => { rig.position.y = 1.4; console.warn('local-floor not available; estimating floor height.'); });
+  }
+  prevBodyPos.set(rig.position.x, 0.4, rig.position.z);
+});
+
+renderer.xr.addEventListener('sessionend', () => {
+  // Hand the position and heading back to the third-person player
+  playerBody.type = CANNON.Body.DYNAMIC;
+  playerBody.updateMassProperties();
+  playerBody.position.set(lastHead.x, 1.0, lastHead.z);
+  playerBody.velocity.set(0, 0, 0);
+  playerBody.wakeUp();
+
+  rig.position.set(0, 0, 0);
+  rig.rotation.set(0, 0, 0);
+  rig.updateMatrixWorld(true);
+  renderer.xr.setReferenceSpace(null);
+  renderer.xr.setReferenceSpaceType('local-floor');
+
+  setWorldForAR(false);
+  for (const c of controllers) c.userData.marker.visible = false;
+  player.visible = true;
+  $('ui').classList.remove('hidden');
+  $('hud').classList.remove('hidden');
+  xrMode = 'phone';
+
+  camera.fov = CAM_FOV; camera.zoom = 1;
+  camera.quaternion.identity();
+  camTarget.set(lastHead.x, 1.4, lastHead.z);
+  onResize();
+});
+
+function readGamepads() {
+  const out = { lx: 0, ly: 0, rx: 0, a: false };
+  const session = renderer.xr.getSession();
+  if (!session) return out;
+  for (const src of session.inputSources) {
+    const gp = src.gamepad;
+    if (!gp) continue;
+    const ax = gp.axes.length >= 4 ? [gp.axes[2], gp.axes[3]] : [gp.axes[0] || 0, gp.axes[1] || 0];
+    if (src.handedness === 'left') { out.lx = ax[0]; out.ly = ax[1]; }
+    else if (src.handedness === 'right') {
+      out.rx = ax[0];
+      out.a = !!(gp.buttons[4] && gp.buttons[4].pressed);   // A button on Quest
+    }
+  }
+  return out;
+}
+
+function updateXR(dt) {
+  const head = camera.getWorldPosition(_v1);
+
+  if (xrMode === 'vr') {
+    const g = readGamepads();
+    const dz = (v) => (Math.abs(v) < 0.15 ? 0 : v);
+    const lx = dz(g.lx), ly = dz(g.ly);
+
+    // Left stick: walk where you look (flattened onto the ground)
+    if (lx || ly) {
+      const fwd = camera.getWorldDirection(_v2); fwd.y = 0;
+      if (fwd.lengthSq() < 1e-4) fwd.set(0, 0, -1);
+      fwd.normalize();
+      const rightX = -fwd.z, rightZ = fwd.x;
+      rig.position.x += (fwd.x * -ly + rightX * lx) * VR_SPEED * dt;
+      rig.position.z += (fwd.z * -ly + rightZ * lx) * VR_SPEED * dt;
+    }
+
+    // Right stick: 30 degree snap turn around your head
+    if (snapReady && Math.abs(g.rx) > 0.7) {
+      snapReady = false;
+      const before = camera.getWorldPosition(_v3).clone();
+      rig.rotation.y += g.rx > 0 ? -SNAP_ANGLE : SNAP_ANGLE;
+      rig.updateMatrixWorld(true);
+      const after = camera.getWorldPosition(_v3);
+      rig.position.x += before.x - after.x;
+      rig.position.z += before.z - after.z;
+    } else if (Math.abs(g.rx) < 0.3) snapReady = true;
+
+    // A button: jump
+    if (g.a && !aWasPressed && rigGrounded) { rigVy = 4.2; rigGrounded = false; }
+    aWasPressed = g.a;
+    if (!rigGrounded) {
+      rigVy -= 9.82 * dt;
+      rig.position.y += rigVy * dt;
+      if (rig.position.y <= 0) { rig.position.y = 0; rigVy = 0; rigGrounded = true; }
+    }
+  }
+
+  // Kinematic body follows the head so you can push objects with your body
+  camera.getWorldPosition(head);
+  lastHead.copy(head);
+  const by = rig.position.y + 0.4;
+  const vx = (head.x - prevBodyPos.x) / Math.max(dt, 1e-3);
+  const vz = (head.z - prevBodyPos.z) / Math.max(dt, 1e-3);
+  playerBody.position.set(head.x, by, head.z);
+  playerBody.velocity.set(THREE.MathUtils.clamp(vx, -6, 6), 0, THREE.MathUtils.clamp(vz, -6, 6));
+  prevBodyPos.set(head.x, by, head.z);
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+function onResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  if (!renderer.xr.isPresenting) renderer.setSize(window.innerWidth, window.innerHeight);
+}
+window.addEventListener('resize', onResize);
+
+const clock = new THREE.Clock();
+let elapsed = 0, rockTimer = 2;
+camTarget.set(0, 1.5, 7);
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  elapsed += dt;
+
+  if (xrMode === 'phone') updatePhone(dt, elapsed);
+  else updateXR(dt);
+
+  world.step(1 / 60, dt, 3);
+
+  // Sync meshes (sleeping bodies are skipped)
+  for (const d of dynamics) {
+    if (d.body.sleepState === CANNON.Body.SLEEPING) continue;
+    d.mesh.position.copy(d.body.interpolatedPosition);
+    d.mesh.quaternion.copy(d.body.interpolatedQuaternion);
+  }
+
+  if (xrMode === 'phone') updatePhoneCamera(dt);
+
+  // Rockfall keeps coming down the slope every few seconds (not in AR)
+  if (xrMode !== 'ar') {
+    rockTimer -= dt;
+    if (rockTimer <= 0) { dropRock(rocks[rockIndex]); rockIndex = (rockIndex + 1) % rocks.length; rockTimer = rr(3.5, 6); }
+  }
+
+  if (placeholder) { placeholder.rotation.y += dt * 0.8; placeholder.position.y = PED_TOP + 0.55 + Math.sin(elapsed * 2) * 0.06; }
+
+  // Keep the shadow camera centred on the action
+  const focus = xrMode === 'phone' ? player.position : lastHead;
+  sun.target.position.set(focus.x, 0, focus.z);
+  sun.position.copy(sun.target.position).add(SUN_OFFSET);
+  shadowCatcher.position.x = focus.x; shadowCatcher.position.z = focus.z;
+
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
